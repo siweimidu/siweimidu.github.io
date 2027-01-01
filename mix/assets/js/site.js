@@ -95,12 +95,13 @@
   /* ---------------- Worker（失败则主线程兜底） ---------------- */
   function getWorker() {
     if (state.worker) return state.worker;
+    if (state.workerBroken) return null;
     try {
       var w = new Worker('assets/js/cipher.worker.js');
       w.onmessage = onWorkerMessage;
-      w.onerror = function () { state.worker = null; };
+      w.onerror = function () { state.workerBroken = true; state.worker = null; failoverToMain(); };
       state.worker = w;
-    } catch (e) { state.worker = null; }
+    } catch (e) { state.workerBroken = true; state.worker = null; }
     return state.worker;
   }
   var pending = null;
@@ -108,22 +109,35 @@
     var d = e.data || {};
     if (!pending || d.id !== pending.id) return;
     var cb = pending; pending = null;
-    cb(d.pixels, d.ms, d.legacy);
+    if (d.error) { // Worker 内部抛错：改走主线程，界面不会卡在忙碌态
+      state.workerBroken = true; state.worker = null;
+      cb.fallback();
+      return;
+    }
+    cb.done(d.pixels, d.ms, d.legacy);
+  }
+  /* Worker 失效时，把当前挂起的任务在主线程重算 */
+  function failoverToMain() {
+    if (!pending) return;
+    var cb = pending; pending = null;
+    cb.fallback();
   }
   function runProcess(op, cb) {
     var sd = new Uint8ClampedArray(state.curData.data);
     var id = ++state.reqId;
+    var finishMain = function () {
+      setTimeout(function () {
+        var t0 = performance.now();
+        var res = window.VeilCipher.process(sd, state.w, state.h, op);
+        cb(res.pixels, Math.max(0.1, performance.now() - t0), res.legacy);
+      }, 30);
+    };
     var w = getWorker();
     if (w) {
-      pending = { id: id, cb: cb };
+      pending = { id: id, done: cb, fallback: finishMain };
       try { w.postMessage({ id: id, sd: sd, w: state.w, h: state.h, op: op }, [sd.buffer]); return; } catch (err) { pending = null; }
     }
-    // 主线程兜底
-    setTimeout(function () {
-      var t0 = performance.now();
-      var res = window.VeilCipher.process(sd, state.w, state.h, op);
-      cb(res.pixels, Math.max(0.1, performance.now() - t0), res.legacy);
-    }, 30);
+    finishMain();
   }
 
   /* ---------------- 画布渲染 ---------------- */
